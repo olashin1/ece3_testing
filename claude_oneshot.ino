@@ -7,6 +7,7 @@ const int weights[SENSOR_COUNT] = {
   -2500, -1800, -1100, -400, 400, 1100, 1800, 2500
 };
 const uint16_t LINE_THRESHOLD = 1500;
+const int MAX_ERROR = 2500;            // Largest possible |error| (outermost sensor weight).
 
 // MOTOR PINS
 const int LEFT_PWM = 40, RIGHT_PWM = 39;
@@ -15,29 +16,35 @@ const int LEFT_DIR = 29, RIGHT_DIR = 30, MOTOR_NSLP = 31;
 // LINE FOLLOWING
 // The loop runs at a fixed rate, so KD has the same effect every loop.
 const unsigned long LOOP_US = 5000;    // 5 ms per loop (200 loops per second).
-const float KP = 0.04;                 // Steering per unit of error.
-const float KD = 0.4;                  // Steering per unit of error change per loop.
-                                       // About 5x the old damping. Raise if it still weaves,
-                                       // lower if it twitches/buzzes. 0 turns damping off.
-const int BASE_SPEED = 70;
-const int PIVOT_SPEED = 100;           // Was 35. Wheel speed (each direction) during the zero-radius turn.
-// Two modes, nothing in between:
-//   |error| <= SHARP_TURN_THRESHOLD -> curve with BOTH wheels forward (inside wheel never stops).
-//   |error| >  SHARP_TURN_THRESHOLD -> zero-radius pivot, wheels opposite.
-const int MAX_STEERING = 40;           // Inside wheel never drops below BASE_SPEED - 40 = 30.
-const int SHARP_TURN_THRESHOLD = 1400; // Line past sensor 2/5 -> pivot. Lower = pivot more often.
+
+// SPEED: full speed when centered, slowing smoothly as the line moves off center.
+const int BASE_SPEED = 100;            // Was 70. Straight-line speed. Raise in steps of ~10.
+const int CURVE_SPEED = 50;            // Forward speed when the line is at the outermost sensor.
+
+// PD GAINS (retune if you change BASE_SPEED; faster usually needs a bit more KP and KD).
+const float KP = 0.045;                // Was 0.04. Steering per unit of error.
+const float KD = 0.5;                  // Was 0.4. Steering per unit of error change per loop.
+                                       // Raise if it weaves on straights, lower if it twitches/buzzes.
+
+// Was 40: the steering maxed out at error 1000 (0.04 * 1000 = 40), so the car couldn't curve
+// any harder, drifted to error 1400 and fell into the pivot. That was the stop-and-adjust.
+const int MAX_STEERING = 80;           // Inside wheel can slow to 0 in a tight curve (never reverses).
+
+// The pivot is now a last resort: only when the line is lost or at the very edge sensor.
+// Gentle and medium curves are handled by the PD controller while still driving forward.
+const int SHARP_TURN_THRESHOLD = 1500; // Was 1400. Lower this if it runs off real sharp corners.
+const int PIVOT_SPEED = 100;           // Wheel speed (each direction) during the zero-radius turn.
 // A fast pivot keeps spinning a little after the motors switch, so it ends BEFORE the line
 // reaches the center and lets momentum finish the turn. Lower if it stops short, raise if it overshoots.
 const int PIVOT_EXIT = 1000;
 
-// 180 TURN AND STOP (encoder based)
-const int TURN_SPEED = 200;                // Was 60. Near full power for a fast 180 (max is 255).
-// At high speed the car keeps rotating briefly after the motors stop, so this is set a bit
-// short of a true 180 (was 360). Ending slightly short is safe: the pivot finishes the job.
+// 180 TURN AND STOP (encoder based) — unchanged
+const int TURN_SPEED = 200;
 const int TURN_COUNTS = 320;               // Encoder counts per wheel. TUNE THIS.
 const unsigned long TURN_TIMEOUT = 3000;   // ms safety stop if encoders fail.
 const int BAR_IGNORE_COUNTS = 150;         // Ignore bars this close to the start or the turn.
 const int BAR_CONFIRM = 3;                 // All-black readings in a row needed for a real bar.
+                                           // Drop to 2 if it starts missing bars at higher speed.
 
 int previousError = 0;
 bool hasPreviousError = false;
@@ -160,7 +167,7 @@ void loop() {
   // Remember which side the line was last on, in case it disappears.
   if (lineSeen && abs(error) > PIVOT_EXIT) lastTurnDirection = error > 0 ? 1 : -1;
 
-  // PIVOT: start when the line is lost or past SHARP_TURN_THRESHOLD,
+  // PIVOT: start when the line is lost or at the edge sensor,
   // keep spinning until the line is back inside PIVOT_EXIT.
   if (pivotDirection == 0) {
     if (!lineSeen || abs(error) > SHARP_TURN_THRESHOLD) pivotDirection = lastTurnDirection;
@@ -175,5 +182,12 @@ void loop() {
   }
 
   int steering = calculateSteering(error);
-  setMotorSpeeds(BASE_SPEED - steering, BASE_SPEED + steering);
+
+  // Slow down in proportion to how far off center the line is:
+  // BASE_SPEED when centered, CURVE_SPEED at the edge. Fast on straights, controlled in curves.
+  int forward = BASE_SPEED - (long)(BASE_SPEED - CURVE_SPEED) * min(abs(error), MAX_ERROR) / MAX_ERROR;
+
+  // Inside wheel slows down (to 0 at most), outside wheel speeds up. Never reverses here.
+  setMotorSpeeds(constrain(forward - steering, 0, 255),
+                 constrain(forward + steering, 0, 255));
 }
