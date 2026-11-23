@@ -31,8 +31,10 @@ const int SHARP_TURN_THRESHOLD = 1400; // Line past sensor 2/5 -> pivot. Lower =
 const int PIVOT_EXIT = 1000;
 
 // 180 TURN AND STOP (encoder based)
-const int TURN_SPEED = 60;
-const int TURN_COUNTS = 360;               // Encoder counts per wheel for 180 degrees. TUNE THIS.
+const int TURN_SPEED = 200;                // Was 60. Near full power for a fast 180 (max is 255).
+// At high speed the car keeps rotating briefly after the motors stop, so this is set a bit
+// short of a true 180 (was 360). Ending slightly short is safe: the pivot finishes the job.
+const int TURN_COUNTS = 320;               // Encoder counts per wheel. TUNE THIS.
 const unsigned long TURN_TIMEOUT = 3000;   // ms safety stop if encoders fail.
 const int BAR_IGNORE_COUNTS = 150;         // Ignore bars this close to the start or the turn.
 const int BAR_CONFIRM = 3;                 // All-black readings in a row needed for a real bar.
@@ -107,6 +109,7 @@ void turnAround() {
   while (encoderDistance() < TURN_COUNTS && millis() - start < TURN_TIMEOUT) {}
   setMotorSpeeds(0, 0);
   resetEncoders();  // Encoders now measure distance since the turn.
+  lastTurnDirection = 1;  // If the line isn't found yet, keep spinning the same way as the turn.
 }
 
 void setup() {
