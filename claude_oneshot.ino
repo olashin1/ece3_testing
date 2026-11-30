@@ -25,12 +25,12 @@ const int MOTOR_NSLP = 31;  // nSLPL; nSLPR is jumpered to it on the motor board
 // ---------- TUNING ----------
 const unsigned long LOOP_US = 5000;      // 5 ms fixed loop.
 const int BASE_SPEED = 125, CURVE_SPEED = 75;  // Speed centered / with line at outermost sensor.
-const long KP_X1000 = 52, KD_X1000 = 700;      // KP 0.052, KD 0.6 (x1000 for integer math).
+const long KP_X1000 = 42, KD_X1000 = 700;      // KP 0.052, KD 0.6 (x1000 for integer math).
 const int MAX_STEERING = 130;            // v8 (was 80). Lower toward 100 if twitchy on straights.
 const int MIN_WHEEL_SPEED = -60;         // v8 (was 0). More negative = tighter PD turns. 0 = original behavior.
-const int SHARP_TURN_THRESHOLD = 2400;   // v8 (was 2100). Lower = pivot more often.
+const int SHARP_TURN_THRESHOLD = 2500;   // v8 (was 2100). Lower = pivot more often.
 const int PIVOT_CONFIRM = 2;             // Readings in a row needed to start a pivot.
-const int PIVOT_SPEED = 120, PIVOT_EXIT = 1100;  // Exit early; momentum finishes the turn.
+const int PIVOT_SPEED = 140, PIVOT_EXIT = 1100;  // Exit early; momentum finishes the turn.
 const int PIVOT_MAX_COUNTS = 200;        // ~100-110 deg, then sweep back the other way.
 const int TURN_SPEED = 200, TURN_COUNTS = 320;  // TURN_COUNTS ~180 deg. TUNE THIS.
 const unsigned long TURN_TIMEOUT = 3000; // ms safety stop if encoders fail.
