@@ -1,195 +1,185 @@
 #include <ECE3.h>
 
-// ===== PINS =====
-const int LEFT_PWM = 40, RIGHT_PWM = 39, LEFT_DIR = 29, RIGHT_DIR = 30, MOTOR_NSLP = 31;
+// v8: built from the original (v6-style) program, NOT v7.
+// Goal: pivot less often so the car doesn't jolt on sharp corners.
+// Changes vs original (all marked "v8"):
+//   1. MAX_STEERING 80 -> 130   : PD can steer harder before the line reaches the edge.
+//   2. SHARP_TURN_THRESHOLD 2100 -> 2400 : pivot only when the line is nearly gone.
+//   3. MIN_WHEEL_SPEED = -60     : inside wheel may reverse slightly during PD steering
+//                                  (was clamped at 0), so PD can make tighter turns itself.
 
-// ===== SENSORS =====
-const int N = 8;
-const int WEIGHTS[N] = {-2500, -1800, -1100, -400, 400, 1100, 1800, 2500};
-const uint16_t LINE_THRESHOLD = 1500;   // Filtered reading above this = black.
-const int MAX_ERROR = 2500;             // Outermost sensor weight.
-const unsigned long LOOP_US = 5000;     // Fixed 5 ms loop, so KD acts the same every loop.
+// ---------- SENSORS ----------
+const int SENSOR_COUNT = 8;
+const int weights[SENSOR_COUNT] = {-2500, -1800, -1100, -400, 400, 1100, 1800, 2500};
+const uint16_t LINE_THRESHOLD = 1500;
+const int MAX_ERROR = 2500;              // Outermost sensor weight.
+uint16_t rawValues[SENSOR_COUNT], sensorHistory[3][SENSOR_COUNT];
+uint16_t sensorValues[SENSOR_COUNT];     // Median of last 3 readings per sensor.
+int historyIndex = 0, lastLinePosition = 0;
+bool historyPrimed = false;
 
-// ===== SPEED =====
-const int BASE_SPEED = 140;             // Straight-line speed. Raise in steps of 10.
-const int CURVE_SPEED = 60;             // Speed when the line is at the outermost sensor.
-const float ACCEL = 2.5;                // Max speed gain per loop. Slowing is instant, speeding up is
-                                        // gradual, so it doesn't surge between back-to-back curves.
+// ---------- MOTOR PINS ----------
+const int LEFT_PWM = 40, RIGHT_PWM = 39, LEFT_DIR = 29, RIGHT_DIR = 30;
+const int MOTOR_NSLP = 31;  // nSLPL; nSLPR is jumpered to it on the motor board.
 
-// ===== STEERING =====
-// Steering is a FRACTION of forward speed: the turn radius for a given error is the same at any
-// speed, so raising BASE_SPEED no longer makes it run wide. turn = 1.0 means the inside wheel stops.
-const float KP = 0.00045;               // Error 2500 -> turn 1.1.
-const float KD = 0.005;                 // Raise if it weaves on straights, lower if it buzzes.
-const float MAX_TURN = 1.35;            // Above 1 the inside wheel reverses slightly in tight curves.
+// ---------- TUNING ----------
+const unsigned long LOOP_US = 5000;      // 5 ms fixed loop.
+const int BASE_SPEED = 110, CURVE_SPEED = 60;  // Speed centered / with line at outermost sensor.
+const long KP_X1000 = 52, KD_X1000 = 600;      // KP 0.052, KD 0.6 (x1000 for integer math).
+const int MAX_STEERING = 130;            // v8 (was 80). Lower toward 100 if twitchy on straights.
+const int MIN_WHEEL_SPEED = -60;         // v8 (was 0). More negative = tighter PD turns. 0 = original behavior.
+const int SHARP_TURN_THRESHOLD = 2400;   // v8 (was 2100). Lower = pivot more often.
+const int PIVOT_CONFIRM = 2;             // Readings in a row needed to start a pivot.
+const int PIVOT_SPEED = 120, PIVOT_EXIT = 1100;  // Exit early; momentum finishes the turn.
+const int PIVOT_MAX_COUNTS = 200;        // ~100-110 deg, then sweep back the other way.
+const int TURN_SPEED = 200, TURN_COUNTS = 320;  // TURN_COUNTS ~180 deg. TUNE THIS.
+const unsigned long TURN_TIMEOUT = 3000; // ms safety stop if encoders fail.
+const int BAR_IGNORE_COUNTS = 150, BAR_CONFIRM = 2;  // Ignore bars near start/turn; readings to confirm.
 
-// ===== PIVOT (zero-radius turn) =====
-const int SHARP_ERROR = 2200;           // Line only on the outermost sensor -> pivot. Lower = pivot more.
-const int CONFIRM = 2;                  // Readings in a row before a pivot or a bar is believed.
-const int PIVOT_SPEED = 130;
-const int PIVOT_EXIT = 1100;            // Stop pivoting this far before center; momentum finishes it.
-                                        // Lower if it stops short, raise if it overshoots.
-const int SWEEP_COUNTS = 200;           // ~110 deg. No line by then -> sweep back the other way.
+// ---------- STATE ----------
+int previousError = 0, barReadings = 0;
+int pivotDirection = 0, lastTurnDirection = 1, pivotReadings = 0;
+int pivotStartLeft = 0, pivotStartRight = 0;
+bool hasPreviousError = false, pivotReversed = false, turnedAround = false, finished = false;
 
-// ===== 180 TURN AND STOP =====
-const int TURN_SPEED = 220;             // Fast, blind part of the 180.
-const int TURN_BLIND_COUNTS = 220;      // ~125 deg spun ignoring sensors (320 counts ~ 180 deg).
-const int TURN_MAX_COUNTS = 480;        // Stop looking for the line after ~270 deg.
-const int BAR_IGNORE_COUNTS = 150;      // Ignore bars this close to the start or the 180.
-
-// ===== STATE =====
-enum State { FOLLOW, PIVOT, TURN180, DONE };
-State state = FOLLOW;
-uint16_t raw[N], hist[3][N], s[N];      // s[] = median of the last 3 readings (kills single glitches).
-int histIdx = 0;
-bool primed = false, turnedAround = false;
-int lastPos = 0, prevError = 0, lastSide = 1, dir = 1, sweepLimit = SWEEP_COUNTS;
-int lostCount = 0, sharpCount = 0, barCount = 0;
-long markL, markR, odoL, odoR;          // Encoder snapshots: current turn / distance since start or 180.
-float speed = CURVE_SPEED;              // Start already rolling, then ramp up to BASE_SPEED.
-
-// ===== MOTORS (positive = forward) =====
-void setMotor(int pwmPin, int dirPin, int v) {
-  v = constrain(v, -255, 255);
-  digitalWrite(dirPin, v < 0 ? HIGH : LOW);
-  analogWrite(pwmPin, abs(v));
+void setMotor(int pwmPin, int dirPin, int speed) {
+  speed = constrain(speed, -255, 255);
+  digitalWrite(dirPin, speed < 0 ? HIGH : LOW);
+  analogWrite(pwmPin, abs(speed));
 }
-void drive(float l, float r) {
-  float m = max(abs(l), abs(r));
-  if (m > 255) { l = l * 255 / m; r = r * 255 / m; }   // Scale both, so the turn ratio is kept.
-  setMotor(LEFT_PWM, LEFT_DIR, (int)l);
-  setMotor(RIGHT_PWM, RIGHT_DIR, (int)r);
-}
-void spin(int d, int sp) { drive(-d * sp, d * sp); }   // d = +1 spins toward +error, -1 the other way.
+void setMotorSpeeds(int l, int r) { setMotor(LEFT_PWM, LEFT_DIR, l); setMotor(RIGHT_PWM, RIGHT_DIR, r); }
 
-// ===== ENCODERS =====
-void setMark(long &l, long &r) { l = getEncoderCount_left(); r = getEncoderCount_right(); }
-int since(long l, long r) {
-  return (abs(getEncoderCount_left() - l) + abs(getEncoderCount_right() - r)) / 2;
+void resetEncoders() { resetEncoderCount_left(); resetEncoderCount_right(); }
+int encoderDistance() { return (abs(getEncoderCount_left()) + abs(getEncoderCount_right())) / 2; }
+void startPivotSweep() { pivotStartLeft = getEncoderCount_left(); pivotStartRight = getEncoderCount_right(); }
+int pivotTravel() {
+  return (abs(getEncoderCount_left() - pivotStartLeft) + abs(getEncoderCount_right() - pivotStartRight)) / 2;
 }
 
-// ===== SENSORS =====
-uint16_t med3(uint16_t a, uint16_t b, uint16_t c) { return max(min(a, b), min(max(a, b), c)); }
+uint16_t median3(uint16_t a, uint16_t b, uint16_t c) { return max(min(a, b), min(max(a, b), c)); }
 
-void readSensors() {
-  ECE3_read_IR(raw);
-  for (int i = 0; i < N; i++) {
-    if (!primed) hist[0][i] = hist[1][i] = hist[2][i] = raw[i];
-    else hist[histIdx][i] = raw[i];
-    s[i] = med3(hist[0][i], hist[1][i], hist[2][i]);
+// Reads + median-filters the sensors. Returns true if every sensor sees black.
+bool readSensors() {
+  ECE3_read_IR(rawValues);
+  int blackCount = 0;
+
+  for (int i = 0; i < SENSOR_COUNT; i++) {
+    if (!historyPrimed)
+      sensorHistory[0][i] = sensorHistory[1][i] =
+          sensorHistory[2][i] = rawValues[i];
+    else
+      sensorHistory[historyIndex][i] = rawValues[i];
+
+    sensorValues[i] = median3(
+        sensorHistory[0][i],
+        sensorHistory[1][i],
+        sensorHistory[2][i]
+    );
+
+    if (sensorValues[i] > LINE_THRESHOLD)
+      blackCount++;
   }
-  primed = true;
-  histIdx = (histIdx + 1) % 3;
+
+  historyPrimed = true;
+  historyIndex = (historyIndex + 1) % 3;
+
+  return blackCount >= 7;
 }
 
-// Returns how many sensors see black. If there are separate black groups, pos is the one
-// closest to where the line was last seen, so a stray mark elsewhere is ignored.
-int findLine(int &pos) {
-  int black = 0, best = 0;
+// Weighted line position. With several black groups, uses the one nearest the last position.
+bool calculateError(int &error) {
   bool found = false;
-  for (int i = 0; i < N;) {
-    if (s[i] <= LINE_THRESHOLD) { i++; continue; }
-    long sum = 0, total = 0;
-    while (i < N && s[i] > LINE_THRESHOLD) {
-      long w = s[i] - LINE_THRESHOLD;
-      sum += w * WEIGHTS[i]; total += w; black++; i++;
+  int best = 0, i = 0;
+  while (i < SENSOR_COUNT) {
+    if (sensorValues[i] <= LINE_THRESHOLD) { i++; continue; }
+    long weightedSum = 0, totalSignal = 0;
+    for (; i < SENSOR_COUNT && sensorValues[i] > LINE_THRESHOLD; i++) {
+      long signal = sensorValues[i] - LINE_THRESHOLD;
+      weightedSum += signal * weights[i];
+      totalSignal += signal;
     }
-    int p = sum / total;
-    if (!found || abs(p - lastPos) < abs(best - lastPos)) { best = p; found = true; }
+    int position = weightedSum / totalSignal;
+    if (!found || abs(position - lastLinePosition) < abs(best - lastLinePosition)) { best = position; found = true; }
   }
-  if (found) pos = lastPos = best;
-  return black;
+  if (found) error = lastLinePosition = best;
+  return found;
 }
 
-// ===== STATES =====
-void startTurn(State st, int d) {
-  state = st; dir = d; sweepLimit = SWEEP_COUNTS;
-  setMark(markL, markR);
+int calculateSteering(int error) {
+  long d = hasPreviousError ? KD_X1000 * (error - previousError) : 0;
+  previousError = error;  hasPreviousError = true;
+  return constrain((KP_X1000 * error + d) / 1000, -MAX_STEERING, MAX_STEERING);
 }
 
-void endTurn(int error) {
-  state = FOLLOW; prevError = error; lastSide = dir;
-  speed = CURVE_SPEED; lostCount = sharpCount = barCount = 0;
+void turnAround() {
+  resetEncoders();
+  unsigned long start = millis();
+  setMotorSpeeds(-TURN_SPEED, TURN_SPEED);
+  while (encoderDistance() < TURN_COUNTS && millis() - start < TURN_TIMEOUT) {}
+  setMotorSpeeds(0, 0);  resetEncoders();
+  lastTurnDirection = 1;
+  historyPrimed = false;  // Drop pre-turn (bar) readings.
+  lastLinePosition = pivotReadings = barReadings = 0;  // Start fresh after the turn.
 }
 
-void follow(int error, int black) {
-  // Bar: every sensor black for CONFIRM readings, and not right after the start or the 180.
-  if (black == N) {
-    if (++barCount >= CONFIRM && since(odoL, odoR) > BAR_IGNORE_COUNTS) {
-      if (turnedAround) { drive(0, 0); digitalWrite(MOTOR_NSLP, LOW); state = DONE; }
-      else { turnedAround = true; startTurn(TURN180, 1); }
-      return;
-    }
-    speed = max(speed, (float)CURVE_SPEED);            // Never sit still on a bar (e.g. the start bar).
-    drive(speed, speed);                               // Not confirmed yet: hold straight.
-    return;
-  }
-  barCount = 0;
-
-  // Line lost: one bad reading keeps the last command, CONFIRM in a row starts a pivot.
-  if (black == 0) {
-    if (++lostCount >= CONFIRM) startTurn(PIVOT, lastSide);
-    return;
-  }
-  lostCount = 0;
-
-  // Line only on the outer edge: too sharp for a rolling turn, pivot.
-  sharpCount = abs(error) > SHARP_ERROR ? sharpCount + 1 : 0;
-  if (sharpCount >= CONFIRM) { startTurn(PIVOT, error > 0 ? 1 : -1); return; }
-
-  if (abs(error) > 400) lastSide = error > 0 ? 1 : -1;  // Always the most recent side, never stale.
-
-  float turn = constrain(KP * error + KD * (error - prevError), -MAX_TURN, MAX_TURN);
-  prevError = error;
-  float target = BASE_SPEED - (float)(BASE_SPEED - CURVE_SPEED) * abs(error) / MAX_ERROR;
-  speed = target < speed ? target : min(target, speed + ACCEL);
-  drive(speed * (1 - turn), speed * (1 + turn));
-}
-
-void pivot(int error, int black) {
-  // Done once the line is near center, or has already swung past it.
-  if (black > 0 && black < N && error * dir < PIVOT_EXIT) { endTurn(error); return; }
-  if (since(markL, markR) > sweepLimit) {              // Turned too far: sweep back the other way.
-    dir = -dir; sweepLimit = 2 * SWEEP_COUNTS;
-    setMark(markL, markR);
-  }
-  spin(dir, PIVOT_SPEED);
-}
-
-void turn180(int error, int black) {
-  int t = since(markL, markR);
-  if (t < TURN_BLIND_COUNTS) { spin(dir, TURN_SPEED); return; }  // Fast; ignores bar and line.
-  if ((black > 0 && black < N && error * dir < PIVOT_EXIT) || t > TURN_MAX_COUNTS) {
-    setMark(odoL, odoR);                                // Bar-ignore distance restarts here.
-    endTurn(error);
-    return;
-  }
-  spin(dir, PIVOT_SPEED);                               // Slower final part, lands on the line.
-}
-
-// ===== MAIN =====
 void setup() {
   ECE3_Init();
-  pinMode(LEFT_PWM, OUTPUT); pinMode(RIGHT_PWM, OUTPUT);
-  pinMode(LEFT_DIR, OUTPUT); pinMode(RIGHT_DIR, OUTPUT);
+  pinMode(LEFT_PWM, OUTPUT);  pinMode(RIGHT_PWM, OUTPUT);
+  pinMode(LEFT_DIR, OUTPUT);  pinMode(RIGHT_DIR, OUTPUT);
   pinMode(MOTOR_NSLP, OUTPUT);
-  drive(0, 0);
+  setMotorSpeeds(0, 0);  // Motors off before enabling the driver.
   digitalWrite(MOTOR_NSLP, HIGH);
-  delay(2000);
-  setMark(odoL, odoR);
+  resetEncoders();  delay(2000);
 }
 
 void loop() {
-  if (state == DONE) return;
-  static unsigned long last = 0;
-  while (micros() - last < LOOP_US) {}
-  last = micros();
+  if (finished) return;
+  static unsigned long lastLoop = 0;
+  while (micros() - lastLoop < LOOP_US) {}  lastLoop = micros();
 
-  readSensors();
-  int error = prevError;
-  int black = findLine(error);
+  // BAR: first confirmed bar = 180 turn, second = stop. Otherwise drive across.
+  if (readSensors()) {
+    pivotDirection = pivotReadings = 0;
+    hasPreviousError = false;
+    if (++barReadings >= BAR_CONFIRM && encoderDistance() > BAR_IGNORE_COUNTS) {
+      if (turnedAround) { setMotorSpeeds(0, 0); finished = true; }  // Second bar: stop.
+      else { turnAround(); turnedAround = true; }
+    } else setMotorSpeeds(BASE_SPEED, BASE_SPEED);
+    return;
+  }
+  barReadings = 0;
 
-  if (state == FOLLOW) follow(error, black);
-  else if (state == PIVOT) pivot(error, black);
-  else turn180(error, black);
+  int error = 0;
+  bool lineSeen = calculateError(error);
+  if (lineSeen && abs(error) > PIVOT_EXIT) lastTurnDirection = error > 0 ? 1 : -1;
+
+  // PIVOT: start after PIVOT_CONFIRM readings of line lost / past threshold.
+  if (pivotDirection == 0) {
+    pivotReadings = (!lineSeen || abs(error) > SHARP_TURN_THRESHOLD) ? pivotReadings + 1 : 0;
+    if (pivotReadings >= PIVOT_CONFIRM) {
+      pivotDirection = lastTurnDirection;  pivotReadings = 0;
+      pivotReversed = false;  startPivotSweep();
+    } else if (!lineSeen) {  // Unconfirmed loss: hold last motor command.
+      hasPreviousError = false;
+      return;
+    }
+  } else if (lineSeen && error * pivotDirection < PIVOT_EXIT) {
+    pivotDirection = 0;      // Line near center or swung past it.
+  }
+
+  if (pivotDirection != 0) {
+    if (!pivotReversed && pivotTravel() > PIVOT_MAX_COUNTS) {  // Safety cap: sweep back once.
+      pivotDirection = -pivotDirection;  pivotReversed = true;  startPivotSweep();
+    }
+    hasPreviousError = false;
+    setMotorSpeeds(-pivotDirection * PIVOT_SPEED, pivotDirection * PIVOT_SPEED);
+    return;
+  }
+
+  // PD steering; slow from BASE_SPEED (centered) to CURVE_SPEED (edge).
+  // v8: inside wheel may reverse down to MIN_WHEEL_SPEED for tighter turns without pivoting.
+  int steering = calculateSteering(error);
+  int forward = BASE_SPEED - (long)(BASE_SPEED - CURVE_SPEED) * abs(error) / MAX_ERROR;
+  setMotorSpeeds(constrain(forward - steering, MIN_WHEEL_SPEED, 255),
+                 constrain(forward + steering, MIN_WHEEL_SPEED, 255));
 }
