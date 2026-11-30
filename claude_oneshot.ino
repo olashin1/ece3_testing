@@ -7,6 +7,8 @@
 //   2. SHARP_TURN_THRESHOLD 2100 -> 2400 : pivot only when the line is nearly gone.
 //   3. MIN_WHEEL_SPEED = -60     : inside wheel may reverse slightly during PD steering
 //                                  (was clamped at 0), so PD can make tighter turns itself.
+// v9: finish-bar detection is lenient so the car stops even when it reaches the end bar at an
+//     angle. The turnaround bar keeps the original strict check (>= 7 sensors black at once).
 
 // ---------- SENSORS ----------
 const int SENSOR_COUNT = 8;
@@ -15,6 +17,7 @@ const uint16_t LINE_THRESHOLD = 1500;
 const int MAX_ERROR = 2500;              // Outermost sensor weight.
 uint16_t rawValues[SENSOR_COUNT], sensorHistory[3][SENSOR_COUNT];
 uint16_t sensorValues[SENSOR_COUNT];     // Median of last 3 readings per sensor.
+uint8_t blackAge[SENSOR_COUNT];          // v9: readings since each sensor last saw black (caps at 255).
 int historyIndex = 0, lastLinePosition = 0;
 bool historyPrimed = false;
 
@@ -25,16 +28,23 @@ const int MOTOR_NSLP = 31;  // nSLPL; nSLPR is jumpered to it on the motor board
 // ---------- TUNING ----------
 const unsigned long LOOP_US = 5000;      // 5 ms fixed loop.
 const int BASE_SPEED = 125, CURVE_SPEED = 75;  // Speed centered / with line at outermost sensor.
-const long KP_X1000 = 42, KD_X1000 = 700;      // KP 0.052, KD 0.6 (x1000 for integer math).
+const long KP_X1000 = 42, KD_X1000 = 700;      // KP 0.042, KD 0.7 (x1000 for integer math).
 const int MAX_STEERING = 130;            // v8 (was 80). Lower toward 100 if twitchy on straights.
 const int MIN_WHEEL_SPEED = -60;         // v8 (was 0). More negative = tighter PD turns. 0 = original behavior.
 const int SHARP_TURN_THRESHOLD = 2500;   // v8 (was 2100). Lower = pivot more often.
 const int PIVOT_CONFIRM = 2;             // Readings in a row needed to start a pivot.
-const int PIVOT_SPEED = 140, PIVOT_EXIT = 1100;  // Exit early; momentum finishes the turn.
+const int PIVOT_SPEED = 160, PIVOT_EXIT = 1300;  // Exit early; momentum finishes the turn.
 const int PIVOT_MAX_COUNTS = 200;        // ~100-110 deg, then sweep back the other way.
 const int TURN_SPEED = 200, TURN_COUNTS = 320;  // TURN_COUNTS ~180 deg. TUNE THIS.
 const unsigned long TURN_TIMEOUT = 3000; // ms safety stop if encoders fail.
 const int BAR_IGNORE_COUNTS = 150, BAR_CONFIRM = 2;  // Ignore bars near start/turn; readings to confirm.
+// v9: FINISH bar only. A reading counts as the finish bar if FINISH_NOW sensors are black right
+// now AND FINISH_SPAN sensors have touched black within the last FINISH_WINDOW readings.
+// An angled bar sweeps across the sensors instead of covering them all at once.
+const int TURN_BAR_COUNT = 7;    // Turnaround bar: strict, unchanged from before.
+const int FINISH_NOW = 5;        // Lower = more tolerant (a normal line covers ~2-3). Try 4 if still missing.
+const int FINISH_SPAN = 7;       // Of 8 sensors, how many must have touched the bar recently.
+const int FINISH_WINDOW = 12;    // Readings (~60 ms). Raise (e.g. 16-20) for steeper angles.
 
 // ---------- STATE ----------
 int previousError = 0, barReadings = 0;
@@ -56,12 +66,15 @@ int pivotTravel() {
   return (abs(getEncoderCount_left() - pivotStartLeft) + abs(getEncoderCount_right() - pivotStartRight)) / 2;
 }
 
+void clearBarMemory() { for (int i = 0; i < SENSOR_COUNT; i++) blackAge[i] = 255; }
+
 uint16_t median3(uint16_t a, uint16_t b, uint16_t c) { return max(min(a, b), min(max(a, b), c)); }
 
-// Reads + median-filters the sensors. Returns true if every sensor sees black.
+// Reads + median-filters the sensors. Returns true if the reading looks like a bar:
+// strict before the turnaround, lenient (angle-tolerant) for the finish bar.
 bool readSensors() {
   ECE3_read_IR(rawValues);
-  int blackCount = 0;
+  int blackCount = 0, recentCount = 0;
 
   for (int i = 0; i < SENSOR_COUNT; i++) {
     if (!historyPrimed)
@@ -76,14 +89,21 @@ bool readSensors() {
         sensorHistory[2][i]
     );
 
-    if (sensorValues[i] > LINE_THRESHOLD)
+    if (sensorValues[i] > LINE_THRESHOLD) {
       blackCount++;
+      blackAge[i] = 0;
+    } else if (blackAge[i] < 255) {
+      blackAge[i]++;
+    }
+    if (blackAge[i] < FINISH_WINDOW)
+      recentCount++;
   }
 
   historyPrimed = true;
   historyIndex = (historyIndex + 1) % 3;
 
-  return blackCount >= 7;
+  if (!turnedAround) return blackCount >= TURN_BAR_COUNT;
+  return blackCount >= FINISH_NOW && recentCount >= FINISH_SPAN;
 }
 
 // Weighted line position. With several black groups, uses the one nearest the last position.
@@ -119,6 +139,7 @@ void turnAround() {
   setMotorSpeeds(0, 0);  resetEncoders();
   lastTurnDirection = 1;
   historyPrimed = false;  // Drop pre-turn (bar) readings.
+  clearBarMemory();       // v9: forget the first bar so it can't count toward the finish.
   lastLinePosition = pivotReadings = barReadings = 0;  // Start fresh after the turn.
 }
 
@@ -129,6 +150,7 @@ void setup() {
   pinMode(MOTOR_NSLP, OUTPUT);
   setMotorSpeeds(0, 0);  // Motors off before enabling the driver.
   digitalWrite(MOTOR_NSLP, HIGH);
+  clearBarMemory();
   resetEncoders();  delay(2000);
 }
 
