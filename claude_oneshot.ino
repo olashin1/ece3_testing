@@ -24,7 +24,7 @@ const int MOTOR_NSLP = 31;  // nSLPL; nSLPR is jumpered to it on the motor board
 
 // ---------- TUNING ----------
 const unsigned long LOOP_US = 5000;      // 5 ms fixed loop.
-const int BASE_SPEED = 110, CURVE_SPEED = 60;  // Speed centered / with line at outermost sensor.
+const int BASE_SPEED = 110, CURVE_SPEED = 75;  // Speed centered / with line at outermost sensor.
 const long KP_X1000 = 52, KD_X1000 = 600;      // KP 0.052, KD 0.6 (x1000 for integer math).
 const int MAX_STEERING = 130;            // v8 (was 80). Lower toward 100 if twitchy on straights.
 const int MIN_WHEEL_SPEED = -60;         // v8 (was 0). More negative = tighter PD turns. 0 = original behavior.
